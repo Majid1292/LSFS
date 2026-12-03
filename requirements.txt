@@ -2,6 +2,6 @@ numpy
 pandas
 scikit-learn
 datasketch
-mrmr_selection
+mrmr-selection
 skrebate
-pyHSICLasso
+# Optional for the HSIC Lasso comparison: pyHSICLasso

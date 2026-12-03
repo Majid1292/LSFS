@@ -30,8 +30,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.svm import SVC, LinearSVC
 from sklearn.ensemble import RandomForestClassifier
 
-from mrmr import mrmr_classif
-from skrebate import ReliefF
+
+
 
 
 # ---------------------------
@@ -248,6 +248,8 @@ def lsfs_select_indices(
         "selected_before_padding": 0,
         "selected_count": 0,
         "shift_constant": 0.0,
+        "retrieved_final_count": 0, "backup_final_count": 0,
+        "backup_scored_count": 0,
         "selection_runtime_sec": np.nan,
     }
 
@@ -288,6 +290,10 @@ def lsfs_select_indices(
         for i in np.flatnonzero(y01 > 0):
             y_mh.update(str(int(i)).encode("utf-8"))
         y_hv = np.asarray(y_mh.hashvalues)
+        y0_mh = MinHash(num_perm=int(k), seed=int(seed))
+        for i in np.flatnonzero(y01 == 0):
+            y0_mh.update(str(int(i)).encode("utf-8"))
+        y0_hv = np.asarray(y0_mh.hashvalues)
 
         for j in valid_cols:
             active = np.flatnonzero(X_train[:, j] > 0.5)
@@ -298,12 +304,18 @@ def lsfs_select_indices(
                 mh.update(str(int(i)).encode("utf-8"))
             feat_hv[int(j)] = np.asarray(mh.hashvalues)
     else:
-        X_nonneg, shift_c = shift_to_nonnegative_global(X_train)
-        diag["shift_constant"] = float(shift_c)
-
-        valid_cols = np.arange(p, dtype=int)
-        col_sums = X_nonneg.sum(axis=0)
-        valid_cols = valid_cols[col_sums > 0]
+        # Per-feature min-max representation fitted exclusively on this training fold.
+        # Do NOT use a global additive shift: it can erase label dependence.
+        col_min = X_train.min(axis=0)
+        col_max = X_train.max(axis=0)
+        span = col_max - col_min
+        X_nonneg = np.zeros_like(X_train, dtype=float)
+        nonconstant = span > eps_std
+        X_nonneg[:, nonconstant] = (
+            X_train[:, nonconstant] - col_min[nonconstant]
+        ) / span[nonconstant]
+        X_nonneg = np.clip(X_nonneg, 0.0, 1.0)
+        valid_cols = np.flatnonzero(nonconstant)
         if drop_constant and len(valid_cols) > 0:
             stds = X_train[:, valid_cols].std(axis=0)
             valid_cols = valid_cols[stds >= eps_std]
@@ -313,6 +325,7 @@ def lsfs_select_indices(
 
         gen = WeightedMinHashGenerator(dim=n, sample_size=int(k), seed=int(seed))
         y_hv = np.asarray(gen.minhash(y01).hashvalues)
+        y0_hv = np.asarray(gen.minhash(1.0 - y01).hashvalues)
         for j in valid_cols:
             v = X_nonneg[:, j]
             if np.all(v == 0):
@@ -336,8 +349,9 @@ def lsfs_select_indices(
         cands = set()
         for band in range(int(b_use)):
             start, end = band * int(r_use), (band + 1) * int(r_use)
-            key = _band_key(y_hv, start, end)
-            cands.update(buckets[band].get(key, []))
+            for query_hv in (y_hv, y0_hv):
+                key = _band_key(query_hv, start, end)
+                cands.update(buckets[band].get(key, []))
         return sorted(int(j) for j in cands)
 
     candidates = _lsh_candidates(b, r)
@@ -385,6 +399,7 @@ def lsfs_select_indices(
                 random_state=int(seed)
             )
             ranked_valid_cache = valid_cols[np.argsort(-mi_valid)]
+            diag["backup_scored_count"] = int(len(valid_cols))
             diag["global_mi_used"] = True
             diag["global_mi_reason"] = reason
         elif reason not in diag["global_mi_reason"]:
@@ -395,7 +410,14 @@ def lsfs_select_indices(
     if len(candidates) == 0:
         ranked_valid = _global_mi_ranking("zero_candidate_rescue")
         K0 = min(max(int(min_features), 1), len(ranked_valid), p)
-        return _finish([int(j) for j in ranked_valid[:K0]])
+        rescue = []
+        for j in ranked_valid:
+            if eligible(j, rescue):
+                rescue.append(int(j))
+            if len(rescue) >= K0:
+                break
+        diag["backup_final_count"] = len(rescue)
+        return _finish(rescue)
 
     # Stage 3 + 5: sketch score and exact MI ONLY on candidate set
     Xc = X_train[:, candidates]
@@ -413,9 +435,12 @@ def lsfs_select_indices(
         for idx, j in enumerate(candidates):
             hv = feat_hv[int(j)]
             if lsh_score_mode == "row":
-                lsh_scores[idx] = _row_match_rate(hv, y_hv)
+                lsh_scores[idx] = max(_row_match_rate(hv, y_hv),
+                                      _row_match_rate(hv, y0_hv))
             else:
-                lsh_scores[idx] = float(np.mean(np.asarray(hv).reshape(-1) == np.asarray(y_hv).reshape(-1)))
+                lsh_scores[idx] = max(
+                    float(np.mean(np.asarray(hv).reshape(-1) == np.asarray(y_hv).reshape(-1))),
+                    float(np.mean(np.asarray(hv).reshape(-1) == np.asarray(y0_hv).reshape(-1))))
 
         mi_norm = _minmax(mi_c)
         lsh_norm = _minmax(lsh_scores)
@@ -428,23 +453,19 @@ def lsfs_select_indices(
     ranked = [int(candidates[i]) for i in order[:min(int(top_m), len(order))]]
 
     # Stage 6: redundancy pruning
+    def eligible(j, current):
+        xj = X_train[:, int(j)]
+        if drop_constant and np.std(xj) < eps_std:
+            return False
+        for s in current:
+            corr = np.corrcoef(xj, X_train[:, int(s)])[0, 1]
+            if np.isfinite(corr) and abs(corr) >= float(corr_thresh):
+                return False
+        return True
+
     selected = []
     for j in ranked:
-        xj = X_train[:, j]
-        if drop_constant and np.std(xj) < eps_std:
-            continue
-        keep = True
-        for s in selected:
-            xs = X_train[:, s]
-            if drop_constant and np.std(xs) < eps_std:
-                continue
-            corr = np.corrcoef(xj, xs)[0, 1]
-            if np.isnan(corr):
-                continue
-            if abs(corr) >= float(corr_thresh):
-                keep = False
-                break
-        if keep:
+        if eligible(j, selected):
             selected.append(int(j))
 
     diag["selected_before_padding"] = int(len(selected))
@@ -456,7 +477,7 @@ def lsfs_select_indices(
         sel_set = set(selected)
         for j in ranked_valid:
             j = int(j)
-            if j not in sel_set:
+            if j not in sel_set and eligible(j, selected):
                 selected.append(j)
                 sel_set.add(j)
                 need -= 1
@@ -481,4 +502,6 @@ def lsfs_select_indices(
                     if need <= 0:
                         break
 
+    diag["retrieved_final_count"] = int(sum(j in set(candidates) for j in selected))
+    diag["backup_final_count"] = int(len(selected) - diag["retrieved_final_count"])
     return _finish(selected)
